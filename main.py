@@ -19,6 +19,7 @@ app = FastAPI(
 origins = [
     "http://localhost:5173",   # Server Vite di default
     "http://127.0.0.1:5173",   # Server Vite alternativo
+    "https://vercel.com/youcef-dz/barber-booking-frontend/EXZxgT5CVw6Rr68pumsnohHsJs23"
     # TODO: In futuro, inserire qui il dominio di produzione (es. https://tuosito.vercel.app)
 ]
 
