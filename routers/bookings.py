@@ -99,7 +99,7 @@ def create_booking_with_otp(phone_number: str = Body(...), otp_code: str = Body(
     payload_dict['end_datetime'] = datetime.fromisoformat(payload_dict['end_datetime'])
     payload = AppointmentCreate(**payload_dict)
 
-    # 3. Pulizia (il codice OTP è monouso)
+# 3. Pulizia (il codice OTP è monouso)
     db.delete(sessione)
     db.commit()
 
@@ -210,7 +210,6 @@ def create_shop(payload: ShopCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(shop)
     return shop
-
 
 @router.post(
     "/services/",
@@ -340,7 +339,7 @@ def get_availability(
             slot_end = slot + duration
             overlaps = False
 
-            # Controlla se questo slot sbatte contro un appuntamento di QUESTO specifico barbiere
+# Controlla se questo slot sbatte contro un appuntamento di QUESTO specifico barbiere
             for app in appointments:
                 if app.barber_id == shift.barber_id:
                     app_start = app.start_datetime.replace(tzinfo=ALGERIA_TZ) if app.start_datetime.tzinfo is None else app.start_datetime
@@ -357,6 +356,35 @@ def get_availability(
 
     # Ordiniamo gli orari dal più presto al più tardi prima di restituirli a React
     return sorted(list(available_slots))
+
+
+@router.get("/shops/{shop_id}/my-bookings", response_model=list[AppointmentResponse])
+def get_user_bookings(
+    shop_id: int,
+    ids: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """
+    Restituisce esclusivamente le prenotazioni dell'utente i cui ID sono salvati nel localStorage.
+    """
+    if not ids:
+        return []
+
+    booking_ids = [int(x) for x in ids.split(",") if x.strip().isdigit()]
+    if not booking_ids:
+        return []
+
+    bookings = list(
+        db.scalars(
+            select(Appointment)
+            .where(
+                Appointment.shop_id == shop_id,
+                Appointment.id.in_(booking_ids),
+            )
+            .order_by(Appointment.start_datetime.asc())
+        )
+    )
+    return bookings
 
 
 @router.delete("/bookings/{appointment_id}", status_code=status.HTTP_204_NO_CONTENT)

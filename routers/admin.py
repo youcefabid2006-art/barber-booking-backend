@@ -36,17 +36,28 @@ def get_current_shop(token: str = Depends(oauth2_scheme), db: Session = Depends(
             raise HTTPException(status_code=401, detail="Credenziali non valide")
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Token scaduto o non valido")
-    
+   
     shop = db.scalar(select(Shop).where(Shop.slug == slug))
     if shop is None:
         raise HTTPException(status_code=401, detail="Negozio non trovato")
-    
+   
     return shop
 
 # ==========================================
 # ROTTE DI SICUREZZA (LOGIN & SETUP)
 # Queste rimangono pubbliche per permettere l'accesso iniziale
 # ==========================================
+
+@router.get("/admin/shops/{shop_id}/password-status")
+def check_password_status(shop_id: int, db: Session = Depends(get_db)):
+    """
+    Verifica se il negozio ha già una password impostata (True/False).
+    Serve al frontend per nascondere il setup iniziale se la password esiste già.
+    """
+    shop = db.get(Shop, shop_id)
+    if not shop:
+        raise HTTPException(status_code=404, detail="Negozio non trovato")
+    return {"has_password": bool(shop.hashed_password)}
 
 @router.post("/admin/shops/{shop_id}/setup-password")
 def setup_initial_password(shop_id: int, password: str = Body(..., embed=True), db: Session = Depends(get_db)):
@@ -59,7 +70,7 @@ def setup_initial_password(shop_id: int, password: str = Body(..., embed=True), 
         raise HTTPException(status_code=404, detail="Negozio non trovato")
     if shop.hashed_password:
         raise HTTPException(status_code=400, detail="Il negozio ha già una password impostata.")
-    
+   
     # Salviamo l'hash, MAI la password in chiaro
     shop.hashed_password = get_password_hash(password)
     db.commit()
@@ -74,10 +85,10 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
     shop = db.scalar(select(Shop).where(Shop.slug == form_data.username))
     if not shop or not shop.hashed_password:
         raise HTTPException(status_code=401, detail="Username (slug) o password errati")
-    
+   
     if not verify_password(form_data.password, shop.hashed_password):
         raise HTTPException(status_code=401, detail="Username (slug) o password errati")
-    
+   
     # Genera il token inserendo lo slug al suo interno come parametro 'sub' (subject)
     access_token = create_access_token(data={"sub": shop.slug})
     return {"access_token": access_token, "token_type": "bearer"}
@@ -114,7 +125,7 @@ def delete_admin_booking(appointment_id: int, db: Session = Depends(get_db), cur
     appointment = db.get(Appointment, appointment_id)
     if appointment is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prenotazione non trovata")
-    
+   
     # Controllo Tenant Isolation
     if appointment.shop_id != current_shop.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi eliminare una prenotazione di un altro negozio")
@@ -139,7 +150,7 @@ def update_shop_details(shop_id: int, payload: ShopCreate, db: Session = Depends
     shop = db.get(Shop, shop_id)
     if not shop:
         raise HTTPException(status_code=404, detail="Negozio non trovato")
-    
+   
     if payload.slug != shop.slug:
         existing = db.scalar(select(Shop).where(Shop.slug == payload.slug))
         if existing:
@@ -173,7 +184,7 @@ def add_service(shop_id: int, payload: ServiceCreate, db: Session = Depends(get_
     """
     if current_shop.id != shop_id or payload.shop_id != shop_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non autorizzato ad aggiungere servizi per questo negozio")
-        
+       
     shop = db.get(Shop, shop_id)
     if not shop:
         raise HTTPException(status_code=404, detail="Negozio non trovato")
@@ -193,11 +204,11 @@ def delete_service(service_id: int, db: Session = Depends(get_db), current_shop:
     service = db.get(Service, service_id)
     if not service:
         raise HTTPException(status_code=404, detail="Servizio non trovato")
-    
+   
     # Controllo Tenant Isolation
     if service.shop_id != current_shop.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi eliminare un servizio di un altro negozio")
-    
+   
     db.delete(service)
     db.commit()
     return
@@ -230,7 +241,7 @@ def add_barber(shop_id: int, payload: BarberCreate, db: Session = Depends(get_db
     """
     if current_shop.id != shop_id or payload.shop_id != shop_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Accesso negato")
-        
+       
     shop = db.get(Shop, shop_id)
     if not shop:
         raise HTTPException(status_code=404, detail="Negozio non trovato")
@@ -255,11 +266,11 @@ def update_barber_shifts(
     barber = db.get(Barber, barber_id)
     if barber is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Barbiere non trovato")
-    
+   
     # Controllo Tenant Isolation
     if barber.shop_id != current_shop.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi modificare i turni di un barbiere di un altro negozio")
-    
+   
     for shift in shifts:
         if shift.barber_id != barber_id:
             raise HTTPException(
@@ -286,7 +297,7 @@ def update_barber_shifts(
         )
         db.add(nuovo_turno)
         nuovi_turni_db.append(nuovo_turno)
-    
+   
     db.commit()
-    
+   
     return {"message": f"Orari aggiornati con successo. Inseriti {len(nuovi_turni_db)} turni."}
