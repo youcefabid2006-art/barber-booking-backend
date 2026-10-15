@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Body
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 import jwt
 
 from database import get_db
@@ -209,8 +210,16 @@ def delete_service(service_id: int, db: Session = Depends(get_db), current_shop:
     if service.shop_id != current_shop.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi eliminare un servizio di un altro negozio")
    
-    db.delete(service)
-    db.commit()
+    try:
+        db.delete(service)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Il servizio ha prenotazioni collegate e non può essere eliminato.",
+        )
+        
     return
 
 # ==========================================
