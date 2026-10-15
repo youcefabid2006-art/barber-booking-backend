@@ -94,7 +94,6 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
     access_token = create_access_token(data={"sub": shop.slug})
     return {"access_token": access_token, "token_type": "bearer"}
 
-
 # ==========================================
 # 1. PRENOTAZIONI (PROTETTE)
 # ==========================================
@@ -195,6 +194,37 @@ def add_service(shop_id: int, payload: ServiceCreate, db: Session = Depends(get_
     db.commit()
     db.refresh(new_service)
     return new_service
+
+@router.put("/admin/services/{service_id}", response_model=ServiceResponse)
+def update_service(
+    service_id: int,
+    name: str = Body(..., min_length=1),
+    description: str | None = Body(None),
+    duration_minutes: int = Body(..., gt=0),
+    price: float = Body(..., ge=0),
+    db: Session = Depends(get_db),
+    current_shop: Shop = Depends(get_current_shop)
+):
+    """
+    Modifica nome, descrizione, durata e prezzo di un servizio.
+    PROTETTA: Verifica che il servizio appartenga al negozio loggato.
+    """
+    service = db.get(Service, service_id)
+    if not service:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Servizio non trovato")
+
+    # Controllo Tenant Isolation
+    if service.shop_id != current_shop.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi modificare un servizio di un altro negozio")
+
+    service.name = name
+    service.description = description
+    service.duration_minutes = duration_minutes
+    service.price = price
+
+    db.commit()
+    db.refresh(service)
+    return service
 
 @router.delete("/admin/services/{service_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_service(service_id: int, db: Session = Depends(get_db), current_shop: Shop = Depends(get_current_shop)):
