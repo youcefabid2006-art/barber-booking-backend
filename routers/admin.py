@@ -184,7 +184,7 @@ def add_service(shop_id: int, payload: ServiceCreate, db: Session = Depends(get_
     """
     if current_shop.id != shop_id or payload.shop_id != shop_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non autorizzato ad aggiungere servizi per questo negozio")
-       
+        
     shop = db.get(Shop, shop_id)
     if not shop:
         raise HTTPException(status_code=404, detail="Negozio non trovato")
@@ -241,7 +241,7 @@ def add_barber(shop_id: int, payload: BarberCreate, db: Session = Depends(get_db
     """
     if current_shop.id != shop_id or payload.shop_id != shop_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Accesso negato")
-       
+        
     shop = db.get(Shop, shop_id)
     if not shop:
         raise HTTPException(status_code=404, detail="Negozio non trovato")
@@ -251,6 +251,58 @@ def add_barber(shop_id: int, payload: BarberCreate, db: Session = Depends(get_db
     db.commit()
     db.refresh(new_barber)
     return new_barber
+
+@router.put("/admin/barbers/{barber_id}", response_model=BarberResponse)
+def update_barber(
+    barber_id: int,
+    name: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_shop: Shop = Depends(get_current_shop)
+):
+    """
+    Modifica il nome di un barbiere.
+    PROTETTA: Verifica che il barbiere appartenga al negozio loggato.
+    """
+    barber = db.get(Barber, barber_id)
+    if not barber:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Barbiere non trovato")
+
+    if barber.shop_id != current_shop.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi modificare un barbiere di un altro negozio")
+
+    barber.name = name
+    db.commit()
+    db.refresh(barber)
+    return barber
+
+@router.delete("/admin/barbers/{barber_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_barber(
+    barber_id: int,
+    db: Session = Depends(get_db),
+    current_shop: Shop = Depends(get_current_shop)
+):
+    """
+    Elimina un barbiere dal team.
+    PROTETTA: Verifica che il barbiere appartenga al negozio loggato.
+    """
+    barber = db.get(Barber, barber_id)
+    if not barber:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Barbiere non trovato")
+
+    if barber.shop_id != current_shop.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi eliminare un barbiere di un altro negozio")
+
+    turni = list(db.scalars(select(BarberShift).where(BarberShift.barber_id == barber_id)))
+    for t in turni:
+        db.delete(t)
+
+    appuntamenti = list(db.scalars(select(Appointment).where(Appointment.barber_id == barber_id)))
+    for a in appuntamenti:
+        a.barber_id = None
+
+    db.delete(barber)
+    db.commit()
+    return
 
 @router.put("/admin/barbers/{barber_id}/shifts", status_code=status.HTTP_200_OK)
 def update_barber_shifts(
