@@ -29,6 +29,236 @@ from schemas import (
 router = APIRouter()
 
 # ==========================================
+# MOTORE SLOT (UNICA FONTE DI VERITÀ)
+# Usato sia da /availability sia dalla creazione della prenotazione:
+# quello che il cliente vede e quello che il server accetta coincidono sempre.
+# ==========================================
+
+# Griglia di default: gli orari di partenza sono ogni 30 minuti dall'inizio del turno.
+# In più, ogni appuntamento esistente "genera" un nuovo orario di partenza alla sua fine
+# (es. 10:00 + 45 min -> compare 10:45), così il barbiere non perde minuti.
+BASE_STEP = timedelta(minutes=30)
+
+
+class SlotStatus(BaseModel):
+    """Un orario mostrato al cliente: available=False significa 'da mostrare sbiadito' (non prenotabile con questo servizio)."""
+    time: str
+    available: bool
+
+
+def _to_algeria(dt: datetime) -> datetime:
+    """Datetime naive = ora algerina; datetime con fuso = convertito in ora algerina."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=ALGERIA_TZ)
+    return dt.astimezone(ALGERIA_TZ)
+
+
+def _candidate_starts(shift_start: datetime, shift_end: datetime, busy) -> set:
+    """Orari di partenza possibili in un turno: griglia di default + fine di ogni appuntamento dentro il turno."""
+    candidates = set()
+    cursor = shift_start
+    while cursor < shift_end:
+        candidates.add(cursor)
+        cursor += BASE_STEP
+    for _, busy_end in busy:
+        if shift_start <= busy_end < shift_end:
+            candidates.add(busy_end)
+    return candidates
+
+
+def _compute_start_times(shifts, busy, day, duration, now) -> set:
+    """
+    Funzione pura (nessun accesso al DB) che calcola gli orari di inizio PRENOTABILI di UN barbiere.
+
+    shifts:   lista di (start_time, end_time) dei turni del barbiere in quel giorno
+    busy:     lista di (start_datetime, end_datetime) degli appuntamenti del barbiere (con fuso)
+    day:      data richiesta
+    duration: durata del servizio (timedelta)
+    now:      ora attuale in fuso algerino
+
+    Uno slot è valido solo se:
+      1. inizia su un orario della griglia (ogni 30 min dall'inizio turno) oppure alla fine di un appuntamento;
+      2. finisce entro la fine del turno (inclusa la durata completa del servizio);
+      3. non si sovrappone a nessun appuntamento esistente;
+      4. è nel futuro (niente orari già passati).
+    """
+    starts = set()
+    if duration <= timedelta(0):
+        return starts
+
+    for shift_start_t, shift_end_t in shifts:
+        shift_start = datetime.combine(day, shift_start_t, tzinfo=ALGERIA_TZ)
+        shift_end = datetime.combine(day, shift_end_t, tzinfo=ALGERIA_TZ)
+
+        for cand in _candidate_starts(shift_start, shift_end, busy):
+            cand_end = cand + duration
+
+            # Il servizio deve finire entro la chiusura del turno
+            if cand_end > shift_end:
+                continue
+
+            # Niente orari già passati
+            if cand <= now:
+                continue
+
+            # Niente sovrapposizioni con appuntamenti esistenti di questo barbiere
+            if any(b_start < cand_end and b_end > cand for b_start, b_end in busy):
+                continue
+
+            starts.add(cand)
+
+    return starts
+
+
+def _compute_visible_start_times(shifts, busy, day, now) -> set:
+    """
+    Orari da MOSTRARE al cliente per UN barbiere, a prescindere dalla durata del servizio:
+    dentro il turno, non passati e non dentro un appuntamento già preso.
+    Quelli che sono anche in _compute_start_times sono cliccabili, gli altri vanno mostrati sbiaditi
+    (il servizio non ci sta: durata troppo lunga per la chiusura o per il prossimo appuntamento).
+    """
+    visible = set()
+    for shift_start_t, shift_end_t in shifts:
+        shift_start = datetime.combine(day, shift_start_t, tzinfo=ALGERIA_TZ)
+        shift_end = datetime.combine(day, shift_end_t, tzinfo=ALGERIA_TZ)
+
+        for cand in _candidate_starts(shift_start, shift_end, busy):
+            if cand <= now:
+                continue
+            if any(b_start <= cand < b_end for b_start, b_end in busy):
+                continue
+            visible.add(cand)
+    return visible
+
+
+def _load_barber_day_data(db: Session, shop_id: int, barber_ids: list[int], day: date):
+    """Carica turni e appuntamenti del giorno. Restituisce ({barber_id: turni}, {barber_id: occupati}, now)."""
+    shifts_by_barber = {barber_id: [] for barber_id in barber_ids}
+    busy_by_barber = {barber_id: [] for barber_id in barber_ids}
+    now = datetime.now(ALGERIA_TZ)
+    if not barber_ids:
+        return shifts_by_barber, busy_by_barber, now
+
+    shifts = list(
+        db.scalars(
+            select(BarberShift).where(
+                BarberShift.barber_id.in_(barber_ids),
+                BarberShift.weekday == day.weekday(),
+            )
+        )
+    )
+    if not shifts:
+        return shifts_by_barber, busy_by_barber, now
+
+    # Tutti gli appuntamenti che toccano la giornata (anche quelli che la attraversano)
+    day_start = datetime.combine(day, time.min, tzinfo=ALGERIA_TZ)
+    day_end = day_start + timedelta(days=1)
+    appointments = list(
+        db.scalars(
+            select(Appointment).where(
+                Appointment.shop_id == shop_id,
+                Appointment.barber_id.in_(barber_ids),
+                Appointment.start_datetime < day_end,
+                Appointment.end_datetime > day_start,
+            )
+        )
+    )
+
+    for s in shifts:
+        shifts_by_barber[s.barber_id].append((s.start_time, s.end_time))
+    for a in appointments:
+        busy_by_barber[a.barber_id].append((_to_algeria(a.start_datetime), _to_algeria(a.end_datetime)))
+
+    return shifts_by_barber, busy_by_barber, now
+
+
+def _free_start_times(db: Session, shop_id: int, barber_ids: list[int], day: date, duration: timedelta) -> dict:
+    """Restituisce {barber_id: set(datetime di inizio prenotabili)} per il giorno richiesto."""
+    shifts_by_barber, busy_by_barber, now = _load_barber_day_data(db, shop_id, barber_ids, day)
+    return {
+        barber_id: _compute_start_times(shifts_by_barber[barber_id], busy_by_barber[barber_id], day, duration, now)
+        for barber_id in barber_ids
+    }
+
+
+def _slot_statuses(db: Session, shop_id: int, barber_ids: list[int], day: date, duration: timedelta) -> list:
+    """
+    Tutti gli orari da mostrare nel giorno, ognuno con available True/False.
+    Con più barbieri un orario è prenotabile se lo è per ALMENO uno di loro.
+    """
+    shifts_by_barber, busy_by_barber, now = _load_barber_day_data(db, shop_id, barber_ids, day)
+    status_by_label = {}
+    for barber_id in barber_ids:
+        visible = _compute_visible_start_times(shifts_by_barber[barber_id], busy_by_barber[barber_id], day, now)
+        bookable = _compute_start_times(shifts_by_barber[barber_id], busy_by_barber[barber_id], day, duration, now)
+        for cand in visible:
+            label = cand.strftime("%H:%M")
+            status_by_label[label] = status_by_label.get(label, False) or (cand in bookable)
+    return [SlotStatus(time=label, available=status_by_label[label]) for label in sorted(status_by_label)]
+
+
+def _validate_booking_slot(db: Session, payload: AppointmentCreate) -> list:
+    """
+    Controlli rigorosi sulla prenotazione, usati sia PRIMA di inviare l'OTP sia alla conferma.
+    - imposta la fine come inizio + durata reale del servizio (non ci si fida del client)
+    - verifica che lo slot sia prenotabile (dentro il turno, servizio completo entro la chiusura,
+      nessuna sovrapposizione, non nel passato)
+    Restituisce la lista dei barbieri che possono prendere quello slot.
+    Solleva HTTPException se lo slot non è prenotabile.
+    """
+    if payload.end_datetime <= payload.start_datetime:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="end_datetime must be after start_datetime")
+
+    shop = db.get(Shop, payload.shop_id)
+    if shop is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found")
+
+    service = db.get(Service, payload.service_id)
+    if service is None or service.shop_id != payload.shop_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Service does not belong to this shop")
+
+    if service.duration_minutes <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid service duration")
+    duration = timedelta(minutes=service.duration_minutes)
+    payload.end_datetime = payload.start_datetime + duration
+
+    # Orario di inizio in ora algerina (secondi e microsecondi azzerati per il confronto con gli slot)
+    start_local = _to_algeria(payload.start_datetime)
+    if start_local <= datetime.now(ALGERIA_TZ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot book a time slot in the past")
+    start_key = start_local.replace(second=0, microsecond=0)
+
+    if payload.barber_id is None:
+        candidates = list(
+            db.scalars(
+                select(Barber).where(
+                    Barber.shop_id == payload.shop_id,
+                    Barber.is_active.is_(True),
+                )
+            )
+        )
+        if not candidates:
+            raise HTTPException(status_code=400, detail="No active barbers found in this shop")
+    else:
+        barber = db.get(Barber, payload.barber_id)
+        if barber is None or barber.shop_id != payload.shop_id or not barber.is_active:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid barber")
+        candidates = [barber]
+
+    slots_by_barber = _free_start_times(
+        db, payload.shop_id, [b.id for b in candidates], start_local.date(), duration
+    )
+    free_barbers = [b for b in candidates if start_key in slots_by_barber[b.id]]
+
+    if not free_barbers:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Time slot is not available for this service",
+        )
+    return free_barbers
+
+
+# ==========================================
 # SCHEMI PER GESTIONE OTP (Prevenzione Spam)
 # ==========================================
 class OTPRequest(BaseModel):
@@ -42,9 +272,13 @@ class OTPRequest(BaseModel):
 @router.post("/request-otp", status_code=status.HTTP_200_OK)
 def request_otp(payload: OTPRequest, db: Session = Depends(get_db)):
     """
-    Riceve i dati della prenotazione ma NON la salva. 
+    Riceve i dati della prenotazione ma NON la salva.
     Genera un codice OTP a 6 cifre, lo associa al numero di telefono e salva tutto temporaneamente.
     """
+    # 0. Controllo PRIMA di inviare il codice: se l'orario non è prenotabile per questo servizio
+    #    (fuori turno, durata troppo lunga, già occupato, nel passato) non viene generato nessun OTP.
+    _validate_booking_slot(db, payload.booking_payload)
+
     # 1. Pulizia: Cancella eventuali OTP precedenti generati da questo numero negli ultimi minuti
     vecchi_otp = db.scalars(select(OtpSession).where(OtpSession.phone_number == payload.phone_number)).all()
     for v in vecchi_otp:
@@ -59,7 +293,7 @@ def request_otp(payload: OTPRequest, db: Session = Depends(get_db)):
         phone_number=payload.phone_number,
         otp_code=codice_segreto,
         # Convertiamo il pydantic model in dizionario compatibile con JSON
-        booking_payload=payload.booking_payload.model_dump(mode='json') 
+        booking_payload=payload.booking_payload.model_dump(mode='json')
     )
     db.add(nuova_sessione)
     db.commit()
@@ -79,7 +313,7 @@ def request_otp(payload: OTPRequest, db: Session = Depends(get_db)):
 )
 def create_booking_with_otp(phone_number: str = Body(...), otp_code: str = Body(...), db: Session = Depends(get_db)):
     """
-    Verifica l'OTP. Se è corretto, preleva la prenotazione messa "in pausa" e la esegue 
+    Verifica l'OTP. Se è corretto, preleva la prenotazione messa "in pausa" e la esegue
     usando la tua logica originale di smistamento intelligente.
     """
     # 1. Verifica del codice OTP
@@ -91,7 +325,7 @@ def create_booking_with_otp(phone_number: str = Body(...), otp_code: str = Body(
     )
     if not sessione:
         raise HTTPException(status_code=400, detail="Codice OTP non valido o scaduto.")
-    
+   
     # 2. Recupero del payload originale (ricostruiamo l'oggetto AppointmentCreate)
     # Riconvertiamo le stringhe ISO 8601 del JSON in oggetti datetime
     payload_dict = sessione.booking_payload
@@ -99,72 +333,19 @@ def create_booking_with_otp(phone_number: str = Body(...), otp_code: str = Body(
     payload_dict['end_datetime'] = datetime.fromisoformat(payload_dict['end_datetime'])
     payload = AppointmentCreate(**payload_dict)
 
-# 3. Pulizia (il codice OTP è monouso)
+    # 3. Pulizia (il codice OTP è monouso)
     db.delete(sessione)
     db.commit()
 
-    # --- INIZIO DELLA TUA LOGICA ORIGINALE DI PRENOTAZIONE INTATTA ---
-    if payload.end_datetime <= payload.start_datetime:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="end_datetime must be after start_datetime")
-
-    shop = db.get(Shop, payload.shop_id)
-    if shop is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found")
-
-    service = db.get(Service, payload.service_id)
-    if service is None or service.shop_id != payload.shop_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Service does not belong to this shop")
+    # --- INIZIO DELLA TUA LOGICA ORIGINALE DI PRENOTAZIONE ---
+    # Stessi controlli di /request-otp: li rifacciamo perché, mentre l'utente inseriva il codice,
+    # qualcun altro potrebbe aver preso lo slot.
+    free_barbers = _validate_booking_slot(db, payload)
 
     # --- INIZIO LOGICA SMISTAMENTO INTELLIGENTE ---
     if payload.barber_id is None:
-        active_barbers = list(
-            db.scalars(
-                select(Barber).where(
-                    Barber.shop_id == payload.shop_id,
-                    Barber.is_active.is_(True),
-                )
-            )
-        )
-        if not active_barbers:
-            raise HTTPException(status_code=400, detail="No active barbers found in this shop")
-
-        free_barbers = []
-        for barber in active_barbers:
-            overlapping = db.scalar(
-                select(Appointment).where(
-                    Appointment.barber_id == barber.id,
-                    Appointment.shop_id == payload.shop_id,
-                    Appointment.start_datetime < payload.end_datetime,
-                    Appointment.end_datetime > payload.start_datetime,
-                )
-            )
-            if overlapping is None:
-                free_barbers.append(barber)
-
-        if not free_barbers:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Time slot is fully booked for all barbers",
-            )
-            
         assigned_barber = random.choice(free_barbers)
         payload.barber_id = assigned_barber.id
-        
-    else:
-        # --- LOGICA NORMALE ---
-        overlapping = db.scalar(
-            select(Appointment).where(
-                Appointment.barber_id == payload.barber_id,
-                Appointment.shop_id == payload.shop_id,
-                Appointment.start_datetime < payload.end_datetime,
-                Appointment.end_datetime > payload.start_datetime,
-            )
-        )
-        if overlapping is not None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Time slot overlaps with an existing appointment",
-            )
 
     appointment = Appointment(**payload.model_dump())
     db.add(appointment)
@@ -230,7 +411,6 @@ def create_service(payload: ServiceCreate, db: Session = Depends(get_db)):
     db.refresh(service)
     return service
 
-
 @router.post(
     "/barbers/",
     response_model=BarberResponse,
@@ -292,70 +472,63 @@ def get_availability(
 
     barber_ids = [b.id for b in barbers]
 
-    # 4. Recuperiamo tutti i TURNI (shifts) per i barbieri selezionati in QUESTO giorno della settimana
-    shifts = list(
-        db.scalars(
-            select(BarberShift).where(
-                BarberShift.barber_id.in_(barber_ids),
-                BarberShift.weekday == weekday
-            )
-        )
-    )
-
-    # Se nessuno ha impostato orari per questo giorno della settimana, restituisci vuoto
-    if not shifts:
-        return []
-
-    # 5. Recuperiamo tutti gli appuntamenti della giornata per sottrarli
-    day_start = datetime.combine(date, datetime.min.time(), tzinfo=ALGERIA_TZ)
-    day_end = datetime.combine(date, datetime.max.time(), tzinfo=ALGERIA_TZ)
-
-    appointments = list(
-        db.scalars(
-            select(Appointment).where(
-                Appointment.shop_id == shop_id,
-                Appointment.barber_id.in_(barber_ids),
-                Appointment.start_datetime >= day_start,
-                Appointment.start_datetime <= day_end,
-            )
-        )
-    )
-
+    # 4-6. MOTORE DI CALCOLO SLOT (turni, appuntamenti, orari passati e durata: tutto in _free_start_times)
     duration = timedelta(minutes=service.duration_minutes)
-    step = timedelta(minutes=30)
-    
+    slots_by_barber = _free_start_times(db, shop_id, barber_ids, date, duration)
+
     # Usiamo un "set" (insieme) per evitare di stampare "09:00" due volte se due barbieri sono liberi contemporaneamente
     available_slots = set()
-
-    # 6. MOTORE DI CALCOLO SLOT
-    for shift in shifts:
-        shift_start = datetime.combine(date, shift.start_time, tzinfo=ALGERIA_TZ)
-        shift_end = datetime.combine(date, shift.end_time, tzinfo=ALGERIA_TZ)
-        
-        slot = shift_start
-        
-        # Finchè lo slot + la durata del taglio non sfora l'orario di fine turno...
-        while slot + duration <= shift_end:
-            slot_end = slot + duration
-            overlaps = False
-
-# Controlla se questo slot sbatte contro un appuntamento di QUESTO specifico barbiere
-            for app in appointments:
-                if app.barber_id == shift.barber_id:
-                    app_start = app.start_datetime.replace(tzinfo=ALGERIA_TZ) if app.start_datetime.tzinfo is None else app.start_datetime
-                    app_end = app.end_datetime.replace(tzinfo=ALGERIA_TZ) if app.end_datetime.tzinfo is None else app.end_datetime
-                    
-                    if app_start < slot_end and app_end > slot:
-                        overlaps = True
-                        break
-            
-            if not overlaps:
-                available_slots.add(slot.strftime("%H:%M"))
-            
-            slot += step
+    for barber_slots in slots_by_barber.values():
+        for slot in barber_slots:
+            available_slots.add(slot.strftime("%H:%M"))
 
     # Ordiniamo gli orari dal più presto al più tardi prima di restituirli a React
     return sorted(list(available_slots))
+
+
+@router.get("/availability/detailed", response_model=list[SlotStatus])
+def get_availability_detailed(
+    shop_id: int,
+    service_id: int,
+    date: date,
+    barber_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+):
+    """
+    Come /availability, ma restituisce anche gli orari NON prenotabili con questo servizio
+    (available=False) così il frontend può mostrarli sbiaditi. Gli orari passati e quelli
+    già occupati da un appuntamento non vengono restituiti.
+    """
+    # 1. Validazione Shop e Service
+    shop = db.get(Shop, shop_id)
+    if shop is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found")
+
+    service = db.get(Service, service_id)
+    if service is None or service.shop_id != shop_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid service")
+
+    # 2. Barbieri (specifico o tutti quelli attivi)
+    if barber_id is not None:
+        barber = db.get(Barber, barber_id)
+        if not barber or barber.shop_id != shop_id or not barber.is_active:
+            raise HTTPException(status_code=400, detail="Invalid barber")
+        barbers = [barber]
+    else:
+        barbers = list(
+            db.scalars(
+                select(Barber).where(
+                    Barber.shop_id == shop_id,
+                    Barber.is_active.is_(True)
+                )
+            )
+        )
+
+    if not barbers:
+        return []
+
+    duration = timedelta(minutes=service.duration_minutes)
+    return _slot_statuses(db, shop_id, [b.id for b in barbers], date, duration)
 
 
 @router.get("/shops/{shop_id}/my-bookings", response_model=list[AppointmentResponse])
