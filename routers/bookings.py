@@ -35,8 +35,9 @@ router = APIRouter()
 # ==========================================
 
 # Griglia di default: gli orari di partenza sono ogni 30 minuti dall'inizio del turno.
-# In più, ogni appuntamento esistente "genera" un nuovo orario di partenza alla sua fine
-# (es. 10:00 + 45 min -> compare 10:45), così il barbiere non perde minuti.
+# SHIFT: dopo ogni appuntamento la griglia RIPARTE dalla sua fine (es. 10:00 + 45 min -> 10:45, 11:15, 11:45...),
+# così il barbiere non resta con buchi morti a metà giornata e i minuti "dispari" si accumulano
+# a ridosso del prossimo appuntamento o della chiusura (dove sono innocui) e si ricompensano da soli.
 BASE_STEP = timedelta(minutes=30)
 
 
@@ -53,17 +54,39 @@ def _to_algeria(dt: datetime) -> datetime:
     return dt.astimezone(ALGERIA_TZ)
 
 
-def _candidate_starts(shift_start: datetime, shift_end: datetime, busy) -> set:
-    """Orari di partenza possibili in un turno: griglia di default + fine di ogni appuntamento dentro il turno."""
-    candidates = set()
+def _free_windows(shift_start: datetime, shift_end: datetime, busy) -> list:
+    """
+    Finestre libere di un turno: gli intervalli tra un appuntamento e l'altro (o tra inizio/fine turno
+    e gli appuntamenti). Gli appuntamenti sovrapposti o attaccati vengono fusi.
+    """
+    intervals = sorted(
+        (max(b_start, shift_start), min(b_end, shift_end))
+        for b_start, b_end in busy
+        if b_start < shift_end and b_end > shift_start
+    )
+    windows = []
     cursor = shift_start
-    while cursor < shift_end:
-        candidates.add(cursor)
-        cursor += BASE_STEP
-    for _, busy_end in busy:
-        if shift_start <= busy_end < shift_end:
-            candidates.add(busy_end)
-    return candidates
+    for b_start, b_end in intervals:
+        if b_start > cursor:
+            windows.append((cursor, b_start))
+        cursor = max(cursor, b_end)
+    if cursor < shift_end:
+        windows.append((cursor, shift_end))
+    return windows
+
+
+def _window_starts(shift_start: datetime, shift_end: datetime, busy) -> list:
+    """
+    Orari di partenza possibili in un turno, come lista di (orario, fine_finestra).
+    In ogni finestra libera la griglia da 30 min riparte dall'inizio della finestra (shift).
+    """
+    starts = []
+    for window_start, window_end in _free_windows(shift_start, shift_end, busy):
+        cursor = window_start
+        while cursor < window_end:
+            starts.append((cursor, window_end))
+            cursor += BASE_STEP
+    return starts
 
 
 def _compute_start_times(shifts, busy, day, duration, now) -> set:
@@ -77,10 +100,10 @@ def _compute_start_times(shifts, busy, day, duration, now) -> set:
     now:      ora attuale in fuso algerino
 
     Uno slot è valido solo se:
-      1. inizia su un orario della griglia (ogni 30 min dall'inizio turno) oppure alla fine di un appuntamento;
-      2. finisce entro la fine del turno (inclusa la durata completa del servizio);
-      3. non si sovrappone a nessun appuntamento esistente;
-      4. è nel futuro (niente orari già passati).
+      1. inizia su un orario della griglia della sua finestra libera (ogni 30 min dall'inizio del turno
+         o dalla fine dell'appuntamento precedente);
+      2. il servizio finisce entro la finestra, cioè prima del prossimo appuntamento e entro la fine del turno;
+      3. è nel futuro (niente orari già passati).
     """
     starts = set()
     if duration <= timedelta(0):
@@ -90,19 +113,13 @@ def _compute_start_times(shifts, busy, day, duration, now) -> set:
         shift_start = datetime.combine(day, shift_start_t, tzinfo=ALGERIA_TZ)
         shift_end = datetime.combine(day, shift_end_t, tzinfo=ALGERIA_TZ)
 
-        for cand in _candidate_starts(shift_start, shift_end, busy):
-            cand_end = cand + duration
-
-            # Il servizio deve finire entro la chiusura del turno
-            if cand_end > shift_end:
-                continue
-
+        for cand, window_end in _window_starts(shift_start, shift_end, busy):
             # Niente orari già passati
             if cand <= now:
                 continue
 
-            # Niente sovrapposizioni con appuntamenti esistenti di questo barbiere
-            if any(b_start < cand_end and b_end > cand for b_start, b_end in busy):
+            # Il servizio deve finire prima del prossimo appuntamento / della chiusura
+            if cand + duration > window_end:
                 continue
 
             starts.add(cand)
@@ -110,22 +127,26 @@ def _compute_start_times(shifts, busy, day, duration, now) -> set:
     return starts
 
 
-def _compute_visible_start_times(shifts, busy, day, now) -> set:
+def _compute_visible_start_times(shifts, busy, day, duration, now) -> set:
     """
-    Orari da MOSTRARE al cliente per UN barbiere, a prescindere dalla durata del servizio:
-    dentro il turno, non passati e non dentro un appuntamento già preso.
+    Orari da MOSTRARE al cliente per UN barbiere. Un orario si mostra se, nella sua finestra libera,
+    ci starebbe almeno uno slot base (30 min) o il servizio stesso se è più corto.
     Quelli che sono anche in _compute_start_times sono cliccabili, gli altri vanno mostrati sbiaditi
-    (il servizio non ci sta: durata troppo lunga per la chiusura o per il prossimo appuntamento).
+    (il servizio scelto non ci sta). Orari passati e già occupati non vengono mostrati.
     """
     visible = set()
+    if duration <= timedelta(0):
+        return visible
+
+    min_length = min(duration, BASE_STEP)
     for shift_start_t, shift_end_t in shifts:
         shift_start = datetime.combine(day, shift_start_t, tzinfo=ALGERIA_TZ)
         shift_end = datetime.combine(day, shift_end_t, tzinfo=ALGERIA_TZ)
 
-        for cand in _candidate_starts(shift_start, shift_end, busy):
+        for cand, window_end in _window_starts(shift_start, shift_end, busy):
             if cand <= now:
                 continue
-            if any(b_start <= cand < b_end for b_start, b_end in busy):
+            if cand + min_length > window_end:
                 continue
             visible.add(cand)
     return visible
@@ -189,7 +210,7 @@ def _slot_statuses(db: Session, shop_id: int, barber_ids: list[int], day: date, 
     shifts_by_barber, busy_by_barber, now = _load_barber_day_data(db, shop_id, barber_ids, day)
     status_by_label = {}
     for barber_id in barber_ids:
-        visible = _compute_visible_start_times(shifts_by_barber[barber_id], busy_by_barber[barber_id], day, now)
+        visible = _compute_visible_start_times(shifts_by_barber[barber_id], busy_by_barber[barber_id], day, duration, now)
         bookable = _compute_start_times(shifts_by_barber[barber_id], busy_by_barber[barber_id], day, duration, now)
         for cand in visible:
             label = cand.strftime("%H:%M")
