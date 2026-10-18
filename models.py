@@ -100,6 +100,11 @@ class Appointment(Base):
     end_datetime: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String, default="confirmed", nullable=False)
 
+    # NUOVO: hash (SHA-256) del token segreto che il cliente riceve alla prenotazione.
+    # Serve a dimostrare che una prenotazione è "sua" (my-bookings). Nullable: le prenotazioni
+    # create prima di questa modifica non hanno token e quindi non sono più visibili al cliente.
+    manage_token_hash: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
     shop: Mapped["Shop"] = relationship(back_populates="appointments")
     barber: Mapped["Barber"] = relationship(back_populates="appointments")
     service: Mapped["Service"] = relationship(back_populates="appointments")
@@ -126,3 +131,25 @@ class OtpSession(Base):
     # Payload temporaneo: contiene Nome, Cognome, Data, Ora, Barbiere, Servizio in formato JSON
     booking_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # NUOVO: errori di digitazione del codice su questa sessione (dopo OTP_MAX_ATTEMPTS scatta il blocco)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+
+
+# NUOVO: registro delle richieste OTP (= SMS inviati). Serve per i limiti per numero, per IP e il tetto giornaliero.
+class OtpRequestLog(Base):
+    __tablename__ = "otp_request_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    phone_number: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    ip_address: Mapped[Optional[str]] = mapped_column(String, index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True, nullable=False)
+
+
+# NUOVO: blocchi crescenti per numero di telefono dopo troppi codici sbagliati (10 min, 30 min, 1 h, ...)
+class OtpPhoneLock(Base):
+    __tablename__ = "otp_phone_locks"
+
+    phone_number: Mapped[str] = mapped_column(String, primary_key=True)
+    strikes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    blocked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_strike_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

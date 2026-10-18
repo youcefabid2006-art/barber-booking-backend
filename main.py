@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -6,13 +8,21 @@ from models import Base
 from routers import bookings, admin
 
 # Genera le tabelle nel database Supabase all'avvio, se non esistono già
+# (crea le tabelle NUOVE; le colonne nuove di tabelle esistenti vanno aggiunte con migrazione_sicurezza.sql)
 Base.metadata.create_all(bind=engine)
+
+# Su Render la variabile d'ambiente RENDER è impostata automaticamente: lì Swagger, ReDoc e openapi.json
+# restano SPENTI. In locale (dove la variabile non esiste) funzionano come sempre.
+IS_PRODUCTION = bool(os.getenv("RENDER"))
 
 # Inizializzazione rigorosa con metadati per la documentazione automatica
 app = FastAPI(
     title="Barber Booking API",
     description="API Full-Stack per la gestione avanzata di prenotazioni multi-negozio.",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
 # Definizione sicura delle origini consentite (CORS)

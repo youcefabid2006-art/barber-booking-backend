@@ -19,7 +19,7 @@ from schemas import (
 )
 
 # Importiamo le funzioni di sicurezza che abbiamo appena creato in auth.py
-from auth import verify_password, get_password_hash, create_access_token, SECRET_KEY, ALGORITHM
+from auth import verify_password, get_password_hash, create_access_token, SECRET_KEY, ALGORITHM, require_master_key
 
 # Creiamo un router dedicato all'admin
 router = APIRouter()
@@ -29,16 +29,24 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/admin/login")
 
 # FUNZIONE GUARDIA: Ora attiva. Proteggerà tutte le rotte in cui viene inserita.
 def get_current_shop(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
-    """Decodifica il token, estrae lo slug (username) e restituisce l'oggetto Shop."""
+    """
+    Decodifica il token, estrae l'ID del negozio (claim 'sub') e restituisce l'oggetto Shop.
+    Il token è legato all'ID (che non cambia mai) e non allo slug (che il negozio può modificare):
+    così un vecchio token non può mai "passare" a un altro negozio che riusa uno slug.
+    'exp' e 'sub' sono obbligatori: un token senza scadenza viene rifiutato.
+    """
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        slug: str = payload.get("sub")
-        if slug is None:
-            raise HTTPException(status_code=401, detail="Credenziali non valide")
-    except jwt.PyJWTError:
+        payload = jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM],
+            options={"require": ["exp", "sub"]},
+        )
+        shop_id = int(payload["sub"])
+    except (jwt.PyJWTError, ValueError, TypeError, KeyError):
         raise HTTPException(status_code=401, detail="Token scaduto o non valido")
    
-    shop = db.scalar(select(Shop).where(Shop.slug == slug))
+    shop = db.get(Shop, shop_id)
     if shop is None:
         raise HTTPException(status_code=401, detail="Negozio non trovato")
    
@@ -46,10 +54,12 @@ def get_current_shop(token: str = Depends(oauth2_scheme), db: Session = Depends(
 
 # ==========================================
 # ROTTE DI SICUREZZA (LOGIN & SETUP)
-# Queste rimangono pubbliche per permettere l'accesso iniziale
+# Il login rimane pubblico; stato e creazione della prima password richiedono la chiave master
 # ==========================================
 
-@router.get("/admin/shops/{shop_id}/password-status")
+# PROTETTA: serve la chiave master (X-Master-Key). Il frontend non la usa più (il modulo "prima password"
+# è stato tolto dalla pagina di login) e così non si può scoprire da fuori quali negozi non hanno password.
+@router.get("/admin/shops/{shop_id}/password-status", dependencies=[Depends(require_master_key)])
 def check_password_status(shop_id: int, db: Session = Depends(get_db)):
     """
     Verifica se il negozio ha già una password impostata (True/False).
@@ -60,7 +70,9 @@ def check_password_status(shop_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Negozio non trovato")
     return {"has_password": bool(shop.hashed_password)}
 
-@router.post("/admin/shops/{shop_id}/setup-password")
+# PROTETTA: serve la chiave master (X-Master-Key). Prima era pubblica: chiunque poteva impostare
+# la prima password di un negozio appena creato e prenderne il controllo.
+@router.post("/admin/shops/{shop_id}/setup-password", dependencies=[Depends(require_master_key)])
 def setup_initial_password(shop_id: int, password: str = Body(..., embed=True), db: Session = Depends(get_db)):
     """
     Rotta nascosta per impostare la PRIMA password del negozio.
@@ -90,8 +102,9 @@ def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db:
     if not verify_password(form_data.password, shop.hashed_password):
         raise HTTPException(status_code=401, detail="Username (slug) o password errati")
    
-    # Genera il token inserendo lo slug al suo interno come parametro 'sub' (subject)
-    access_token = create_access_token(data={"sub": shop.slug})
+    # Genera il token inserendo l'ID del negozio come parametro 'sub' (subject).
+    # Deve essere una stringa (lo richiedono le versioni recenti di PyJWT).
+    access_token = create_access_token(data={"sub": str(shop.id)})
     return {"access_token": access_token, "token_type": "bearer"}
 
 # ==========================================

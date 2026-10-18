@@ -1,32 +1,59 @@
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
-import random # Assicurati di averlo!
+import hashlib
+import math
+import os
+import re
+import secrets
+import random # Ora serve solo per smistare il barbiere. I codici OTP usano "secrets".
 
 # AGGIUNTO per gestire gli schemi OTP al volo senza toccare schemas.py
 from pydantic import BaseModel, Field
 
 ALGERIA_TZ = ZoneInfo("Africa/Algiers")
 
-from fastapi import APIRouter, Depends, HTTPException, status, Body
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Body
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from database import get_db
-# AGGIUNTO: OtpSession per la tabella dei codici SMS
-from models import Appointment, Barber, Service, Shop, BarberShift, OtpSession
+# AGGIUNTO: OtpSession per la tabella dei codici SMS, OtpRequestLog e OtpPhoneLock per limiti e blocchi
+from models import Appointment, Barber, Service, Shop, BarberShift, OtpSession, OtpRequestLog, OtpPhoneLock
 from schemas import (
     AppointmentCreate,
     AppointmentResponse,
-    BarberCreate,
-    BarberResponse,
-    ServiceCreate,
-    ServiceResponse,
     ShopCreate,
     ShopResponse,
 )
+# La chiave master ora vive in auth.py (la usano anche le rotte admin)
+from auth import require_master_key
 
 router = APIRouter()
+
+# ==========================================
+# LIMITI DI SICUREZZA (tutti modificabili qui)
+# ==========================================
+# Codice OTP (stessa logica dei servizi come Twilio Verify: 6 cifre, validità 10 min, 5 tentativi per codice)
+OTP_TTL = timedelta(minutes=10)                # validità del codice
+OTP_MAX_ATTEMPTS = 5                           # errori consentiti su un singolo codice
+OTP_RESEND_COOLDOWN = timedelta(seconds=60)    # attesa minima tra due richieste per lo stesso numero
+OTP_MAX_PER_PHONE_10MIN = 3                    # SMS per numero ogni 10 minuti
+OTP_MAX_PER_PHONE_DAY = 5                      # SMS per numero ogni 24 ore
+OTP_MAX_PER_IP_HOUR = 20                       # SMS per IP ogni ora (largo: sulle reti mobili molti clienti condividono l'IP)
+OTP_DAILY_CAP = int(os.getenv("OTP_DAILY_CAP", "150"))  # TETTO GIORNALIERO TOTALE di SMS: protegge il tuo portafoglio
+# Blocco dopo OTP_MAX_ATTEMPTS errori: cresce a ogni blocco successivo (10 min, 30 min, 1 h, 3 h, 12 h, 24 h)
+OTP_LOCK_MINUTES = [10, 30, 60, 180, 720, 1440]
+OTP_LOCK_DECAY = timedelta(days=2)             # senza nuovi blocchi per 2 giorni si riparte dal primo livello
+
+# Prenotazioni per numero di telefono (per negozio)
+MAX_BOOKINGS_PER_PHONE_PER_DAY = 1             # una sola prenotazione nello stesso giorno
+MAX_ACTIVE_BOOKINGS_PER_PHONE = 3              # prenotazioni future attive contemporaneamente
+REQUIRE_SAME_NAME_PER_PHONE = True             # finché ha prenotazioni attive, un numero può usare un solo nome+cognome
+MAX_DAYS_AHEAD = 60                            # non si prenota oltre 60 giorni
+
+# Numeri locali che iniziano con 0 (es. 0555 12 34 56) vengono letti come algerini
+DEFAULT_COUNTRY_CODE = "+213"
 
 # ==========================================
 # MOTORE SLOT (UNICA FONTE DI VERITÀ)
@@ -247,6 +274,9 @@ def _validate_booking_slot(db: Session, payload: AppointmentCreate) -> list:
     start_local = _to_algeria(payload.start_datetime)
     if start_local <= datetime.now(ALGERIA_TZ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot book a time slot in the past")
+    # NUOVO: non si prenota oltre MAX_DAYS_AHEAD giorni (la frase contiene "time slot" così il frontend mostra il popup orario)
+    if start_local.date() > datetime.now(ALGERIA_TZ).date() + timedelta(days=MAX_DAYS_AHEAD):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Time slot is too far in the future")
     start_key = start_local.replace(second=0, microsecond=0)
 
     if payload.barber_id is None:
@@ -280,103 +310,424 @@ def _validate_booking_slot(db: Session, payload: AppointmentCreate) -> list:
 
 
 # ==========================================
-# SCHEMI PER GESTIONE OTP (Prevenzione Spam)
+# UTILITÀ DI SICUREZZA (telefono, OTP, limiti, token)
+# ==========================================
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Datetime letto dal DB: se è naive (es. SQLite) lo trattiamo come UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _api_error(http_status: int, code: str, message: str, retry_after: Optional[float] = None) -> HTTPException:
+    """
+    Errore con 'code' (per il frontend) e 'message' (in francese, mostrabile al cliente).
+    NB: gli errori sugli orari restano stringhe semplici ("time slot ..."): il frontend li riconosce così.
+    """
+    headers = {"Retry-After": str(max(int(math.ceil(retry_after)), 1))} if retry_after else None
+    return HTTPException(status_code=http_status, detail={"code": code, "message": message}, headers=headers)
+
+
+def _wait_label(seconds: float) -> str:
+    """Es. 45 -> '45 secondes', 600 -> '10 minutes', 5400 -> '2 heures'."""
+    seconds = max(1, int(math.ceil(seconds)))
+    if seconds < 60:
+        return f"{seconds} seconde" + ("s" if seconds > 1 else "")
+    if seconds < 3600:
+        minutes = (seconds + 59) // 60
+        return f"{minutes} minute" + ("s" if minutes > 1 else "")
+    hours = (seconds + 3599) // 3600
+    return f"{hours} heure" + ("s" if hours > 1 else "")
+
+
+def _normalize_phone(raw: str) -> str:
+    """
+    Porta qualsiasi scrittura dello stesso numero allo stesso formato (+213XXXXXXXXX), altrimenti
+    "0555 12 34 56", "+213 555123456" e "00213555123456" sarebbero numeri diversi e aggirerebbero
+    tutti i limiti. Solleva 400 se il numero non è valido (così non si spreca nemmeno un SMS).
+    """
+    invalid = _api_error(
+        400, "invalid_phone",
+        "Numéro de téléphone invalide. Utilisez le format +213 5XX XX XX XX ou 05XX XX XX XX.",
+    )
+    cleaned = re.sub(r"[\s\-\.\(\)]", "", raw or "")
+    if cleaned.startswith("00"):
+        cleaned = "+" + cleaned[2:]
+    elif cleaned.startswith("0"):
+        cleaned = DEFAULT_COUNTRY_CODE + cleaned[1:]
+    # Errore comune: "+213 0555..." (lo zero iniziale locale non va dopo il prefisso)
+    if cleaned.startswith(DEFAULT_COUNTRY_CODE + "0"):
+        cleaned = DEFAULT_COUNTRY_CODE + cleaned[len(DEFAULT_COUNTRY_CODE) + 1:]
+    if cleaned.startswith(DEFAULT_COUNTRY_CODE):
+        if not re.fullmatch(re.escape(DEFAULT_COUNTRY_CODE) + r"\d{9}", cleaned):
+            raise invalid
+    elif not re.fullmatch(r"\+\d{8,15}", cleaned):
+        raise invalid
+    return cleaned
+
+
+def _norm_name(value: str) -> str:
+    """Nome confrontabile: senza spazi doppi e senza differenze di maiuscole."""
+    return " ".join((value or "").split()).casefold()
+
+
+def _hash_token(token: str) -> str:
+    """Nel DB teniamo solo l'hash del token: se il DB trapela, i token dei clienti non trapelano."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _client_ip(request: Request) -> Optional[str]:
+    """
+    IP del cliente. Su Render arriva in X-Forwarded-For. Un attaccante potrebbe falsificare l'header
+    e aggirare il solo limite per IP: restano comunque i limiti per numero e il tetto giornaliero.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else None
+
+
+def _generate_otp() -> str:
+    """Codice di 6 cifre generato con 'secrets' (casuale crittografico, non prevedibile come random)."""
+    return str(secrets.randbelow(900000) + 100000)
+
+
+def _send_otp_sms(phone: str, code: str) -> None:
+    """
+    UNICO punto di invio dell'SMS. Per ora lo stampiamo nel terminale per testarlo gratis.
+    Quando colleghi il provider SMS, sostituisci il contenuto di questa funzione
+    e TOGLI la stampa del codice (nei log di Render il codice resterebbe visibile).
+    """
+    print(f"\n{'='*40}")
+    print(f"📱 SMS INVIATO AL NUMERO: {phone}")
+    print(f"🔑 CODICE DI CONFERMA: {code}")
+    print(f"{'='*40}\n")
+
+
+# --- Blocchi crescenti per numero di telefono ---
+
+def _get_phone_lock(db: Session, phone: str, for_update: bool = False):
+    stmt = select(OtpPhoneLock).where(OtpPhoneLock.phone_number == phone)
+    if for_update:
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
+
+
+def _raise_if_phone_locked(db: Session, phone: str, now: datetime) -> None:
+    lock = _get_phone_lock(db, phone)
+    if lock is not None and lock.blocked_until is not None:
+        remaining = (_as_utc(lock.blocked_until) - now).total_seconds()
+        if remaining > 0:
+            raise _api_error(
+                429, "phone_locked",
+                f"Trop de tentatives. Réessayez dans {_wait_label(remaining)}.",
+                retry_after=remaining,
+            )
+
+
+def _register_strike(db: Session, phone: str, now: datetime) -> float:
+    """Registra un blocco (sempre più lungo a ogni volta) e restituisce la sua durata in secondi."""
+    lock = _get_phone_lock(db, phone, for_update=True)
+    if lock is None:
+        lock = OtpPhoneLock(phone_number=phone, strikes=0)
+        db.add(lock)
+    elif lock.last_strike_at is not None and now - _as_utc(lock.last_strike_at) > OTP_LOCK_DECAY:
+        lock.strikes = 0  # nessun blocco da un bel po': si riparte dal livello più basso
+    minutes = OTP_LOCK_MINUTES[min(lock.strikes, len(OTP_LOCK_MINUTES) - 1)]
+    lock.strikes += 1
+    lock.last_strike_at = now
+    lock.blocked_until = now + timedelta(minutes=minutes)
+    return minutes * 60
+
+
+def _reset_phone_lock(db: Session, phone: str) -> None:
+    lock = _get_phone_lock(db, phone)
+    if lock is not None:
+        lock.strikes = 0
+        lock.blocked_until = None
+
+
+# --- Limiti sulle richieste di OTP (= costo SMS) ---
+
+def _count_otp_requests(db: Session, since: datetime, phone: Optional[str] = None, ip: Optional[str] = None) -> int:
+    stmt = select(func.count()).select_from(OtpRequestLog).where(OtpRequestLog.created_at > since)
+    if phone is not None:
+        stmt = stmt.where(OtpRequestLog.phone_number == phone)
+    if ip is not None:
+        stmt = stmt.where(OtpRequestLog.ip_address == ip)
+    return db.scalar(stmt) or 0
+
+
+def _enforce_otp_rate_limits(db: Session, phone: str, ip: Optional[str], now: datetime) -> None:
+    # 1. Attesa minima tra due invii allo stesso numero
+    last_sent = db.scalar(select(func.max(OtpRequestLog.created_at)).where(OtpRequestLog.phone_number == phone))
+    if last_sent is not None:
+        wait = (OTP_RESEND_COOLDOWN - (now - _as_utc(last_sent))).total_seconds()
+        if wait > 0:
+            raise _api_error(
+                429, "otp_cooldown",
+                f"Veuillez patienter {_wait_label(wait)} avant de demander un nouveau code.",
+                retry_after=wait,
+            )
+    # 2. Massimo per numero ogni 10 minuti
+    if _count_otp_requests(db, now - timedelta(minutes=10), phone=phone) >= OTP_MAX_PER_PHONE_10MIN:
+        raise _api_error(
+            429, "otp_rate_limited",
+            "Trop de demandes de code. Réessayez dans quelques minutes.",
+            retry_after=600,
+        )
+    # 3. Massimo per numero ogni 24 ore
+    if _count_otp_requests(db, now - timedelta(days=1), phone=phone) >= OTP_MAX_PER_PHONE_DAY:
+        raise _api_error(
+            429, "otp_daily_limit",
+            "Limite quotidienne de codes atteinte pour ce numéro. Réessayez demain.",
+            retry_after=3600,
+        )
+    # 4. Massimo per IP ogni ora
+    if ip and _count_otp_requests(db, now - timedelta(hours=1), ip=ip) >= OTP_MAX_PER_IP_HOUR:
+        raise _api_error(
+            429, "otp_ip_limited",
+            "Trop de demandes depuis cette connexion. Réessayez plus tard.",
+            retry_after=3600,
+        )
+    # 5. Tetto giornaliero totale: il "fusibile" che limita quanto puoi spendere in SMS al giorno
+    if _count_otp_requests(db, now - timedelta(days=1)) >= OTP_DAILY_CAP:
+        raise _api_error(
+            503, "otp_daily_cap",
+            "Le service de confirmation par SMS est momentanément saturé. Réessayez plus tard ou contactez le salon.",
+            retry_after=3600,
+        )
+
+
+# --- Limiti sulle prenotazioni per numero di telefono ---
+
+def _enforce_booking_limits(db: Session, payload: AppointmentCreate) -> None:
+    """
+    Un numero di telefono (per negozio):
+      - non può avere più di MAX_BOOKINGS_PER_PHONE_PER_DAY prenotazioni nello stesso giorno;
+      - non può avere più di MAX_ACTIVE_BOOKINGS_PER_PHONE prenotazioni future attive;
+      - finché ha prenotazioni attive, può usare un solo nome+cognome (se REQUIRE_SAME_NAME_PER_PHONE).
+    Si controlla sia prima dell'SMS (non si paga un SMS inutile) sia alla conferma.
+    """
+    now = datetime.now(ALGERIA_TZ)
+    existing = list(
+        db.scalars(
+            select(Appointment).where(
+                Appointment.shop_id == payload.shop_id,
+                Appointment.customer_phone == payload.customer_phone,
+                Appointment.end_datetime > now,
+            )
+        )
+    )
+
+    new_day = _to_algeria(payload.start_datetime).date()
+    same_day = sum(1 for a in existing if _to_algeria(a.start_datetime).date() == new_day)
+    if same_day >= MAX_BOOKINGS_PER_PHONE_PER_DAY:
+        raise _api_error(
+            400, "daily_booking_limit",
+            "Une seule réservation par jour est autorisée avec ce numéro de téléphone.",
+        )
+    if len(existing) >= MAX_ACTIVE_BOOKINGS_PER_PHONE:
+        raise _api_error(
+            400, "too_many_active_bookings",
+            f"Vous avez déjà {len(existing)} réservations à venir dans ce salon. Attendez qu'une soit passée pour en faire une nouvelle.",
+        )
+    if REQUIRE_SAME_NAME_PER_PHONE and existing:
+        new_name = (_norm_name(payload.customer_name), _norm_name(payload.customer_surname))
+        if any((_norm_name(a.customer_name), _norm_name(a.customer_surname)) != new_name for a in existing):
+            # Non si rivela il nome dell'altra prenotazione (privacy)
+            raise _api_error(
+                400, "phone_name_mismatch",
+                "Ce numéro de téléphone est déjà utilisé pour une réservation à venir sous un autre nom. "
+                "Utilisez le même nom et prénom, ou contactez le salon.",
+            )
+
+
+# ==========================================
+# SCHEMI PER GESTIONE OTP E PRENOTAZIONI (Prevenzione Spam)
 # ==========================================
 class OTPRequest(BaseModel):
     phone_number: str
     booking_payload: AppointmentCreate # Riceviamo l'intera prenotazione e la mettiamo "in pausa"
+
+
+class AppointmentCreatedResponse(AppointmentResponse):
+    """Risposta alla creazione: come AppointmentResponse + il token segreto (si riceve UNA SOLA VOLTA)."""
+    manage_token: str
+
+
+class MyBookingItem(BaseModel):
+    id: int = Field(..., ge=1, le=2_147_483_647)
+    token: str = Field(..., min_length=20, max_length=200)
+
+
+class MyBookingsRequest(BaseModel):
+    items: list[MyBookingItem] = Field(default_factory=list, max_length=50)
+
 
 # ==========================================
 # ROTTE DI PRENOTAZIONE E OTP
 # ==========================================
 
 @router.post("/request-otp", status_code=status.HTTP_200_OK)
-def request_otp(payload: OTPRequest, db: Session = Depends(get_db)):
+def request_otp(payload: OTPRequest, request: Request, db: Session = Depends(get_db)):
     """
     Riceve i dati della prenotazione ma NON la salva.
     Genera un codice OTP a 6 cifre, lo associa al numero di telefono e salva tutto temporaneamente.
+    Prima di spendere un SMS controlla: numero valido e coerente, numero non bloccato, orario prenotabile,
+    limiti di prenotazione del numero, limiti di invio.
     """
-    # 0. Controllo PRIMA di inviare il codice: se l'orario non è prenotabile per questo servizio
-    #    (fuori turno, durata troppo lunga, già occupato, nel passato) non viene generato nessun OTP.
-    _validate_booking_slot(db, payload.booking_payload)
+    now = _utcnow()
+    ip = _client_ip(request)
 
-    # 1. Pulizia: Cancella eventuali OTP precedenti generati da questo numero negli ultimi minuti
-    vecchi_otp = db.scalars(select(OtpSession).where(OtpSession.phone_number == payload.phone_number)).all()
-    for v in vecchi_otp:
-        db.delete(v)
-    db.commit()
+    # 0. Telefono: stesso formato per tutti e UGUALE a quello scritto nella prenotazione
+    #    (altrimenti uno verificherebbe il suo numero e prenoterebbe a nome di un altro)
+    phone = _normalize_phone(payload.phone_number)
+    booking = payload.booking_payload
+    if _normalize_phone(booking.customer_phone) != phone:
+        raise _api_error(400, "phone_mismatch", "Le numéro de téléphone ne correspond pas à celui de la réservation.")
+    booking.customer_phone = phone
 
-    # 2. Generazione Codice Sergreto
-    codice_segreto = str(random.randint(100000, 999999))
+    # 1. Numero bloccato per troppi codici sbagliati?
+    _raise_if_phone_locked(db, phone, now)
 
-    # 3. Salva la "Prenotazione in Sospeso"
-    nuova_sessione = OtpSession(
-        phone_number=payload.phone_number,
-        otp_code=codice_segreto,
-        # Convertiamo il pydantic model in dizionario compatibile con JSON
-        booking_payload=payload.booking_payload.model_dump(mode='json')
+    # 2. Se l'orario non è prenotabile per questo servizio (fuori turno, durata troppo lunga, già occupato,
+    #    nel passato) non viene generato nessun OTP.
+    _validate_booking_slot(db, booking)
+
+    # 3. Limiti di prenotazione per questo numero (controllati PRIMA di spendere un SMS)
+    _enforce_booking_limits(db, booking)
+
+    # 4. Limiti sugli invii di SMS
+    _enforce_otp_rate_limits(db, phone, ip, now)
+
+    # 5. Pulizia: sessioni scadute, log vecchi, e l'eventuale codice precedente di questo numero
+    db.execute(delete(OtpSession).where(OtpSession.created_at < now - OTP_TTL))
+    db.execute(delete(OtpRequestLog).where(OtpRequestLog.created_at < now - timedelta(days=2)))
+    db.execute(delete(OtpSession).where(OtpSession.phone_number == phone))
+
+    # 6. Generazione codice e salvataggio della "Prenotazione in Sospeso"
+    codice_segreto = _generate_otp()
+    db.add(
+        OtpSession(
+            phone_number=phone,
+            otp_code=codice_segreto,
+            attempts=0,
+            created_at=now,
+            # Convertiamo il pydantic model in dizionario compatibile con JSON
+            booking_payload=booking.model_dump(mode='json'),
+        )
     )
-    db.add(nuova_sessione)
+    db.add(OtpRequestLog(phone_number=phone, ip_address=ip, created_at=now))
     db.commit()
 
-    # LOGICA DI INVIO (Per ora lo stampiamo nel terminale per testarlo gratis)
-    print(f"\n{'='*40}")
-    print(f"📱 SMS INVIATO AL NUMERO: {payload.phone_number}")
-    print(f"🔑 CODICE DI CONFERMA: {codice_segreto}")
-    print(f"{'='*40}\n")
+    _send_otp_sms(phone, codice_segreto)
 
     return {"message": "Codice inviato via SMS."}
 
+
 @router.post(
     "/bookings/",
-    response_model=AppointmentResponse,
+    response_model=AppointmentCreatedResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def create_booking_with_otp(phone_number: str = Body(...), otp_code: str = Body(...), db: Session = Depends(get_db)):
     """
     Verifica l'OTP. Se è corretto, preleva la prenotazione messa "in pausa" e la esegue
     usando la tua logica originale di smistamento intelligente.
+    Il codice scade dopo 10 minuti; dopo 5 errori il numero viene bloccato (10 min, poi 30, poi 1 h, ...).
     """
-    # 1. Verifica del codice OTP
+    now = _utcnow()
+    phone = _normalize_phone(phone_number)
+
+    # 1. Numero bloccato?
+    _raise_if_phone_locked(db, phone, now)
+
+    # 2. Sessione OTP del numero. with_for_update = blocco di riga: più tentativi in parallelo
+    #    non possono aggirare il contatore degli errori.
     sessione = db.scalar(
-        select(OtpSession).where(
-            OtpSession.phone_number == phone_number,
-            OtpSession.otp_code == otp_code
-        )
+        select(OtpSession)
+        .where(OtpSession.phone_number == phone)
+        .order_by(OtpSession.created_at.desc())
+        .with_for_update()
     )
-    if not sessione:
-        raise HTTPException(status_code=400, detail="Codice OTP non valido o scaduto.")
-   
-    # 2. Recupero del payload originale (ricostruiamo l'oggetto AppointmentCreate)
+    if sessione is None:
+        raise _api_error(400, "otp_invalid", "Code invalide ou expiré. Demandez un nouveau code.")
+
+    # 3. Scadenza (10 minuti)
+    if now - _as_utc(sessione.created_at) > OTP_TTL:
+        db.delete(sessione)
+        db.commit()
+        raise _api_error(400, "otp_expired", "Ce code a expiré. Demandez un nouveau code.")
+
+    # 4. Confronto del codice (a tempo costante) e conteggio degli errori
+    if not secrets.compare_digest(sessione.otp_code.encode(), (otp_code or "").strip().encode()):
+        sessione.attempts = (sessione.attempts or 0) + 1
+        if sessione.attempts >= OTP_MAX_ATTEMPTS:
+            db.delete(sessione)
+            seconds = _register_strike(db, phone, now)
+            db.commit()
+            raise _api_error(
+                429, "otp_locked",
+                f"Trop de codes erronés. Réessayez dans {_wait_label(seconds)}.",
+                retry_after=seconds,
+            )
+        remaining = OTP_MAX_ATTEMPTS - sessione.attempts
+        db.commit()
+        raise _api_error(
+            400, "otp_invalid",
+            f"Code incorrect. Il vous reste {remaining} tentative" + ("s" if remaining > 1 else "") + ".",
+        )
+
+    # 5. Recupero del payload originale (ricostruiamo l'oggetto AppointmentCreate)
     # Riconvertiamo le stringhe ISO 8601 del JSON in oggetti datetime
-    payload_dict = sessione.booking_payload
+    payload_dict = dict(sessione.booking_payload)
     payload_dict['start_datetime'] = datetime.fromisoformat(payload_dict['start_datetime'])
     payload_dict['end_datetime'] = datetime.fromisoformat(payload_dict['end_datetime'])
     payload = AppointmentCreate(**payload_dict)
 
-    # 3. Pulizia (il codice OTP è monouso)
+    # 6. Pulizia (il codice OTP è monouso)
     db.delete(sessione)
     db.commit()
+
+    # Difesa in profondità: il numero verificato deve essere quello della prenotazione
+    if _normalize_phone(payload.customer_phone) != phone:
+        raise _api_error(400, "phone_mismatch", "Le numéro de téléphone ne correspond pas à celui de la réservation.")
+    payload.customer_phone = phone
 
     # --- INIZIO DELLA TUA LOGICA ORIGINALE DI PRENOTAZIONE ---
     # Stessi controlli di /request-otp: li rifacciamo perché, mentre l'utente inseriva il codice,
     # qualcun altro potrebbe aver preso lo slot.
     free_barbers = _validate_booking_slot(db, payload)
+    _enforce_booking_limits(db, payload)
 
     # --- INIZIO LOGICA SMISTAMENTO INTELLIGENTE ---
     if payload.barber_id is None:
         assigned_barber = random.choice(free_barbers)
         payload.barber_id = assigned_barber.id
 
-    appointment = Appointment(**payload.model_dump())
+    # Token segreto della prenotazione: al cliente va in chiaro UNA volta, nel DB solo l'hash
+    manage_token = secrets.token_urlsafe(32)
+    appointment = Appointment(**payload.model_dump(), manage_token_hash=_hash_token(manage_token))
     db.add(appointment)
+    _reset_phone_lock(db, phone)  # prenotazione riuscita: si azzerano i blocchi di questo numero
     db.commit()
     db.refresh(appointment)
-    return appointment
+    return AppointmentCreatedResponse(
+        **AppointmentResponse.model_validate(appointment).model_dump(),
+        manage_token=manage_token,
+    )
 
 
 # ==========================================
-# ROTTE DI VETRINA E DISPONIBILITÀ (INTATTE)
+# ROTTE DI VETRINA E DISPONIBILITÀ
 # ==========================================
 
 @router.get("/shops/{slug}", response_model=ShopResponse)
@@ -394,10 +745,12 @@ def get_shop_by_slug(slug: str, db: Session = Depends(get_db)):
     return shop
 
 
+# PROTETTA: serve la chiave master (X-Master-Key)
 @router.post(
     "/shops/",
     response_model=ShopResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_master_key)],
 )
 def create_shop(payload: ShopCreate, db: Session = Depends(get_db)):
     existing = db.scalar(select(Shop).where(Shop.slug == payload.slug))
@@ -413,46 +766,11 @@ def create_shop(payload: ShopCreate, db: Session = Depends(get_db)):
     db.refresh(shop)
     return shop
 
-@router.post(
-    "/services/",
-    response_model=ServiceResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_service(payload: ServiceCreate, db: Session = Depends(get_db)):
-    shop = db.get(Shop, payload.shop_id)
-    if shop is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Shop not found",
-        )
-
-    service = Service(**payload.model_dump())
-    db.add(service)
-    db.commit()
-    db.refresh(service)
-    return service
-
-@router.post(
-    "/barbers/",
-    response_model=BarberResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_barber(payload: BarberCreate, db: Session = Depends(get_db)):
-    shop = db.get(Shop, payload.shop_id)
-    if shop is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Shop not found",
-        )
-
-    barber = Barber(**payload.model_dump())
-    db.add(barber)
-    db.commit()
-    db.refresh(barber)
-    return barber
+# RIMOSSE: create_service e create_barber (con chiave master). Servizi e barbieri si creano
+# dalle rotte protette da token in admin.py (che controllano anche che il negozio sia quello giusto).
 
 
-@router.get("/availability", response_model=list[str])
+@router.get("/availability", response_model=list[SlotStatus])
 def get_availability(
     shop_id: int,
     service_id: int,
@@ -460,6 +778,12 @@ def get_availability(
     barber_id: Optional[int] = None,
     db: Session = Depends(get_db),
 ):
+    """
+    UNICA rotta pubblica per gli orari (ha sostituito /availability e /availability/detailed).
+    Restituisce gli orari da mostrare, ognuno con available True/False: False = non prenotabile
+    con questo servizio (il frontend lo mostra sbiadito). Gli orari passati e quelli già occupati
+    da un appuntamento non vengono restituiti.
+    """
     # 1. Validazione Shop e Service
     shop = db.get(Shop, shop_id)
     if shop is None:
@@ -469,67 +793,14 @@ def get_availability(
     if service is None or service.shop_id != shop_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid service")
 
-    # 2. Otteniamo il giorno della settimana (0 = Lunedì, ..., 6 = Domenica)
-    weekday = date.weekday()
-
-    # 3. Filtriamo i barbieri (specifico o tutti quelli attivi)
-    if barber_id is not None:
-        barber = db.get(Barber, barber_id)
-        if not barber or barber.shop_id != shop_id or not barber.is_active:
-            raise HTTPException(status_code=400, detail="Invalid barber")
-        barbers = [barber]
-    else:
-        barbers = list(
-            db.scalars(
-                select(Barber).where(
-                    Barber.shop_id == shop_id,
-                    Barber.is_active.is_(True)
-                )
-            )
-        )
-
-    if not barbers:
+    # 2. NUOVO: intervallo di date ragionevole (niente passato, niente anni nel futuro)
+    today = datetime.now(ALGERIA_TZ).date()
+    if date < today:
         return []
+    if date > today + timedelta(days=MAX_DAYS_AHEAD):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Date too far in the future")
 
-    barber_ids = [b.id for b in barbers]
-
-    # 4-6. MOTORE DI CALCOLO SLOT (turni, appuntamenti, orari passati e durata: tutto in _free_start_times)
-    duration = timedelta(minutes=service.duration_minutes)
-    slots_by_barber = _free_start_times(db, shop_id, barber_ids, date, duration)
-
-    # Usiamo un "set" (insieme) per evitare di stampare "09:00" due volte se due barbieri sono liberi contemporaneamente
-    available_slots = set()
-    for barber_slots in slots_by_barber.values():
-        for slot in barber_slots:
-            available_slots.add(slot.strftime("%H:%M"))
-
-    # Ordiniamo gli orari dal più presto al più tardi prima di restituirli a React
-    return sorted(list(available_slots))
-
-
-@router.get("/availability/detailed", response_model=list[SlotStatus])
-def get_availability_detailed(
-    shop_id: int,
-    service_id: int,
-    date: date,
-    barber_id: Optional[int] = None,
-    db: Session = Depends(get_db),
-):
-    """
-    Come /availability, ma restituisce anche gli orari NON prenotabili con questo servizio
-    (available=False) così il frontend può mostrarli sbiaditi. Gli orari passati e quelli
-    già occupati da un appuntamento non vengono restituiti.
-    """
-    # 1. Validazione Shop e Service
-    shop = db.get(Shop, shop_id)
-    if shop is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shop not found")
-
-    service = db.get(Service, service_id)
-    if service is None or service.shop_id != shop_id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid service")
-
-    # 2. Barbieri (specifico o tutti quelli attivi)
+    # 3. Barbieri (specifico o tutti quelli attivi)
     if barber_id is not None:
         barber = db.get(Barber, barber_id)
         if not barber or barber.shop_id != shop_id or not barber.is_active:
@@ -552,53 +823,69 @@ def get_availability_detailed(
     return _slot_statuses(db, shop_id, [b.id for b in barbers], date, duration)
 
 
-@router.get("/shops/{shop_id}/my-bookings", response_model=list[AppointmentResponse])
+@router.post("/shops/{shop_id}/my-bookings", response_model=list[AppointmentResponse])
 def get_user_bookings(
     shop_id: int,
-    ids: Optional[str] = None,
+    payload: MyBookingsRequest,
     db: Session = Depends(get_db),
 ):
     """
-    Restituisce esclusivamente le prenotazioni dell'utente i cui ID sono salvati nel localStorage.
+    Restituisce SOLO le prenotazioni di cui il cliente conosce il token segreto
+    (ricevuto alla prenotazione e salvato nel suo localStorage). Id e shop_id da soli non bastano:
+    senza il token giusto la prenotazione non viene restituita, quindi non si possono vedere
+    le prenotazioni di altri clienti né provando gli id né cambiando negozio.
     """
-    if not ids:
+    if not payload.items:
         return []
 
-    booking_ids = [int(x) for x in ids.split(",") if x.strip().isdigit()]
-    if not booking_ids:
-        return []
-
+    token_by_id = {item.id: item.token for item in payload.items}
     bookings = list(
         db.scalars(
             select(Appointment)
             .where(
                 Appointment.shop_id == shop_id,
-                Appointment.id.in_(booking_ids),
+                Appointment.id.in_(list(token_by_id.keys())),
             )
             .order_by(Appointment.start_datetime.asc())
         )
     )
-    return bookings
+
+    own_bookings = []
+    for appointment in bookings:
+        if not appointment.manage_token_hash:
+            continue  # prenotazione creata prima dei token: non è dimostrabile, non si mostra
+        provided_hash = _hash_token(token_by_id[appointment.id])
+        if secrets.compare_digest(provided_hash, appointment.manage_token_hash):
+            own_bookings.append(appointment)
+    return own_bookings
 
 
-@router.delete("/bookings/{appointment_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_booking(appointment_id: int, db: Session = Depends(get_db)):
-    appointment = db.get(Appointment, appointment_id)
-    if appointment is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Appointment not found",
-        )
-
-    now_utc = datetime.now(timezone.utc)
-    time_diff = appointment.start_datetime - now_utc
-
-    if time_diff.total_seconds() < 86400:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot cancel appointment less than 24 hours in advance",
-        )
-
-    db.delete(appointment)
-    db.commit()
-    return
+# ==========================================
+# CANCELLAZIONE PRENOTAZIONE LATO CLIENTE: DISATTIVATA (ancora non è nel frontend).
+# Era PUBBLICA: chiunque poteva cancellare qualsiasi prenotazione provando gli id.
+# Quando la riattiveremo dovrà richiedere il token della prenotazione (header X-Booking-Token,
+# confrontato con manage_token_hash) oltre alla regola delle 24 ore, e usare
+# _to_algeria(appointment.start_datetime) - datetime.now(ALGERIA_TZ) per il calcolo (il codice
+# sotto va in errore se start_datetime è naive).
+# ==========================================
+# @router.delete("/bookings/{appointment_id}", status_code=status.HTTP_204_NO_CONTENT)
+# def delete_booking(appointment_id: int, db: Session = Depends(get_db)):
+#     appointment = db.get(Appointment, appointment_id)
+#     if appointment is None:
+#         raise HTTPException(
+#             status_code=status.HTTP_404_NOT_FOUND,
+#             detail="Appointment not found",
+#         )
+#
+#     now_utc = datetime.now(timezone.utc)
+#     time_diff = appointment.start_datetime - now_utc
+#
+#     if time_diff.total_seconds() < 86400:
+#         raise HTTPException(
+#             status_code=status.HTTP_400_BAD_REQUEST,
+#             detail="Cannot cancel appointment less than 24 hours in advance",
+#         )
+#
+#     db.delete(appointment)
+#     db.commit()
+#     return
