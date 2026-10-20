@@ -46,6 +46,17 @@ OTP_DAILY_CAP = int(os.getenv("OTP_DAILY_CAP", "150"))  # TETTO GIORNALIERO TOTA
 OTP_LOCK_MINUTES = [10, 30, 60, 180, 720, 1440]
 OTP_LOCK_DECAY = timedelta(days=2)             # senza nuovi blocchi per 2 giorni si riparte dal primo livello
 
+# NEGOZI DEMO con OTP automatico: per gli shop_id elencati in OTP_AUTO_SHOP_IDS (variabile d'ambiente, es. "1")
+# /request-otp NON manda l'SMS ma restituisce il codice nella risposta, e il frontend lo conferma da solo.
+# Variabile assente o vuota = funzione SPENTA per tutti i negozi. Le voci non numeriche vengono ignorate.
+# La verifica del codice in /bookings/ (scadenza, tentativi, blocchi) e tutti i limiti restano identici.
+OTP_AUTO_SHOP_IDS = frozenset(
+    int(item) for item in os.getenv("OTP_AUTO_SHOP_IDS", "").replace(" ", "").split(",")
+    if item.isascii() and item.isdigit()
+)
+if OTP_AUTO_SHOP_IDS:
+    print(f"⚠️  OTP AUTOMATICO attivo per i negozi {sorted(OTP_AUTO_SHOP_IDS)}: nessun SMS, il codice viene restituito dal server")
+
 # Prenotazioni per numero di telefono (per negozio)
 MAX_BOOKINGS_PER_PHONE_PER_DAY = 1             # una sola prenotazione nello stesso giorno
 MAX_ACTIVE_BOOKINGS_PER_PHONE = 3              # prenotazioni future attive contemporaneamente
@@ -627,6 +638,12 @@ def request_otp(payload: OTPRequest, request: Request, db: Session = Depends(get
     )
     db.add(OtpRequestLog(phone_number=phone, ip_address=ip, created_at=now))
     db.commit()
+
+    # Negozio demo (vedi OTP_AUTO_SHOP_IDS): nessun SMS, il codice viene restituito e il frontend lo conferma da solo.
+    # Si decide in base a booking.shop_id, già verificato da _validate_booking_slot (negozio esistente, servizio e
+    # barbiere appartenenti a quel negozio): il client non può attivare la funzione per un altro negozio.
+    if booking.shop_id in OTP_AUTO_SHOP_IDS:
+        return {"message": "Codice generato automaticamente (negozio demo).", "auto_code": codice_segreto}
 
     _send_otp_sms(phone, codice_segreto)
 
