@@ -642,6 +642,7 @@ def request_otp(payload: OTPRequest, request: Request, db: Session = Depends(get
     # Negozio demo (vedi OTP_AUTO_SHOP_IDS): nessun SMS, il codice viene restituito e il frontend lo conferma da solo.
     # Si decide in base a booking.shop_id, già verificato da _validate_booking_slot (negozio esistente, servizio e
     # barbiere appartenenti a quel negozio): il client non può attivare la funzione per un altro negozio.
+    
     if booking.shop_id in OTP_AUTO_SHOP_IDS:
         return {"message": "Codice generato automaticamente (negozio demo).", "auto_code": codice_segreto}
 

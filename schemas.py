@@ -1,5 +1,5 @@
 from datetime import datetime, time # AGGIUNTO time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -74,6 +74,8 @@ class ShopBase(BaseModel):
     whatsapp_number: Optional[str] = None
     opening_hours: Optional[dict[str, Any]] = None
     images: Optional[list[Any]] = None
+    # NUOVO: tipo di attività, decide il tema grafico del frontend
+    business_type: Literal["barber", "beauty"] = "barber"
 
 
 class ShopCreate(ShopBase):

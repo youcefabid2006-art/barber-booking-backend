@@ -34,6 +34,10 @@ class Shop(Base):
     opening_hours: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
     images: Mapped[Optional[list[Any]]] = mapped_column(JSON, nullable=True)
 
+    # NUOVO: tipo di attività ("barber" = barbiere, "beauty" = salone di bellezza).
+    # Il frontend lo usa per scegliere il tema grafico. I negozi esistenti restano "barber".
+    business_type: Mapped[str] = mapped_column(String, nullable=False, default="barber", server_default="barber")
+
     hashed_password: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 
     barbers: Mapped[list["Barber"]] = relationship(back_populates="shop")

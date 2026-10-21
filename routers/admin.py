@@ -185,9 +185,49 @@ def update_shop_details(shop_id: int, payload: ShopCreate, db: Session = Depends
     db.refresh(shop)
     return shop
 
+# PROTETTA: serve il token dell'admin del negozio E la chiave master (X-Master-Key).
+# Pensata per l'uso dallo Swagger: sostituisce le immagini della vetrina
+# (la PRIMA della lista è la copertina mostrata in cima alla pagina del negozio).
+@router.put(
+    "/admin/shops/{shop_id}/images",
+    response_model=ShopResponse,
+    dependencies=[Depends(require_master_key)],
+)
+def update_shop_images(
+    shop_id: int,
+    images: list[str] = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_shop: Shop = Depends(get_current_shop)
+):
+    """
+    Sostituisce l'elenco delle immagini della vetrina (la prima è la copertina).
+    PROTETTA: token admin del negozio + chiave master.
+    Lista vuota = nessuna immagine (la pagina mostra l'immagine di default).
+    """
+    if current_shop.id != shop_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi modificare le immagini di un altro negozio")
+
+    shop = db.get(Shop, shop_id)
+    if not shop:
+        raise HTTPException(status_code=404, detail="Negozio non trovato")
+
+    # Togliamo gli spazi ai bordi e scartiamo le voci vuote: nel database non finisce mai un'immagine "vuota"
+    shop.images = [url.strip() for url in images if url and url.strip()]
+
+    db.commit()
+    db.refresh(shop)
+    return shop
+
 # ==========================================
 # 3. GESTIONE SERVIZI (PROTETTE)
 # ==========================================
+
+def _clean_category(value: str | None) -> str | None:
+    """
+    Normalizza la categoria di un servizio: toglie gli spazi ai bordi e
+    trasforma stringa vuota / solo spazi in None (= nessuna categoria).
+    """
+    return (value or "").strip() or None
 
 @router.post("/admin/shops/{shop_id}/services", response_model=ServiceResponse, status_code=status.HTTP_201_CREATED)
 def add_service(shop_id: int, payload: ServiceCreate, db: Session = Depends(get_db), current_shop: Shop = Depends(get_current_shop)):
@@ -197,12 +237,15 @@ def add_service(shop_id: int, payload: ServiceCreate, db: Session = Depends(get_
     """
     if current_shop.id != shop_id or payload.shop_id != shop_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non autorizzato ad aggiungere servizi per questo negozio")
-        
+
     shop = db.get(Shop, shop_id)
     if not shop:
         raise HTTPException(status_code=404, detail="Negozio non trovato")
 
-    new_service = Service(**payload.model_dump())
+    # La categoria passa da _clean_category: così nel database non finisce mai una categoria "vuota"
+    service_data = payload.model_dump()
+    service_data["category"] = _clean_category(service_data.get("category"))
+    new_service = Service(**service_data)
     db.add(new_service)
     db.commit()
     db.refresh(new_service)
@@ -215,11 +258,12 @@ def update_service(
     description: str | None = Body(None),
     duration_minutes: int = Body(..., gt=0),
     price: float = Body(..., ge=0),
+    category: str | None = Body(None),
     db: Session = Depends(get_db),
     current_shop: Shop = Depends(get_current_shop)
 ):
     """
-    Modifica nome, descrizione, durata e prezzo di un servizio.
+    Modifica nome, descrizione, durata, prezzo e categoria di un servizio.
     PROTETTA: Verifica che il servizio appartenga al negozio loggato.
     """
     service = db.get(Service, service_id)
@@ -234,6 +278,7 @@ def update_service(
     service.description = description
     service.duration_minutes = duration_minutes
     service.price = price
+    service.category = _clean_category(category)
 
     db.commit()
     db.refresh(service)
