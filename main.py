@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from database import engine
 from models import Base
-from routers import bookings, admin
+from routers import public, admin
 
 # Genera le tabelle nel database Supabase all'avvio, se non esistono già
 # (crea le tabelle NUOVE; le colonne nuove di tabelle esistenti vanno aggiunte con migrazione_sicurezza.sql)
@@ -44,7 +44,7 @@ app.add_middleware(
 
 # Inclusione del router con versioning (Best Practice fondamentale)
 app.include_router(
-    bookings.router,
+    public.router,
     prefix="/api/v1",
     tags=["Booking Engine"]
 )
