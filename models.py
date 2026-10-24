@@ -42,6 +42,9 @@ class Shop(Base):
 
     barbers: Mapped[list["Barber"]] = relationship(back_populates="shop")
     services: Mapped[list["Service"]] = relationship(back_populates="shop")
+    # NUOVO: prodotti della Boutique. order_by garantisce un ordine stabile (per id = ordine di inserimento):
+    # senza, dopo una modifica Postgres può restituire le righe in ordine diverso e le categorie "saltellerebbero".
+    products: Mapped[list["Product"]] = relationship(back_populates="shop", order_by="Product.id")
     appointments: Mapped[list["Appointment"]] = relationship(back_populates="shop")
     admin_users: Mapped[list["AdminUser"]] = relationship(back_populates="shop")
 
@@ -88,6 +91,23 @@ class Service(Base):
 
     shop: Mapped["Shop"] = relationship(back_populates="services")
     appointments: Mapped[list["Appointment"]] = relationship(back_populates="service")
+
+
+# NUOVO: prodotti della Boutique (catalogo vetrina, nessun pagamento online).
+# La tabella è NUOVA, quindi la crea da sola Base.metadata.create_all all'avvio (main.py): nessuna migrazione SQL.
+class Product(Base):
+    __tablename__ = "products"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    shop_id: Mapped[int] = mapped_column(ForeignKey("shops.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    price: Mapped[float] = mapped_column(Float, nullable=False)
+    category: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # Link all'immagine (come shop.images): nessun upload, si salva solo l'indirizzo
+    image_url: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
+    shop: Mapped["Shop"] = relationship(back_populates="products")
 
 
 class Appointment(Base):

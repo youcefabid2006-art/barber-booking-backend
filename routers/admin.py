@@ -6,12 +6,14 @@ from sqlalchemy.exc import IntegrityError
 import jwt
 
 from database import get_db
-from models import Appointment, Barber, BarberShift, Shop, Service
+from models import Appointment, Barber, BarberShift, Product, Shop, Service
 from schemas import (
     AppointmentResponse,
     BarberShiftCreate,
     BarberResponse,
     BarberCreate,
+    ProductCreate,
+    ProductResponse,
     ShopCreate,
     ShopResponse,
     ServiceCreate,
@@ -450,3 +452,101 @@ def update_barber_shifts(
     db.commit()
    
     return {"message": f"Orari aggiornati con successo. Inseriti {len(nuovi_turni_db)} turni."}
+
+# ==========================================
+# 5. GESTIONE PRODOTTI DELLA BOUTIQUE (PROTETTE)
+# NUOVO: il catalogo dei prodotti che il negozio mostra nella sezione "Boutique" della vetrina.
+# Stesso schema delle rotte dei servizi: token admin + controllo che tutto appartenga al negozio loggato.
+# ==========================================
+
+def _clean_image_url(value: str | None) -> str | None:
+    """
+    Normalizza il link dell'immagine di un prodotto: toglie gli spazi ai bordi e
+    trasforma stringa vuota / solo spazi in None (= nessuna immagine, il frontend mostra un segnaposto).
+    Accetta solo indirizzi http(s): nel database non finisce mai altro (es. "javascript:...").
+    """
+    url = (value or "").strip()
+    if not url:
+        return None
+    if not url.lower().startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="L'immagine deve essere un link che inizia con http:// o https://",
+        )
+    return url
+
+@router.post("/admin/shops/{shop_id}/products", response_model=ProductResponse, status_code=status.HTTP_201_CREATED)
+def add_product(shop_id: int, payload: ProductCreate, db: Session = Depends(get_db), current_shop: Shop = Depends(get_current_shop)):
+    """
+    Aggiunge un prodotto al catalogo della Boutique.
+    PROTETTA: Verifica token e corrispondenza ID.
+    """
+    if current_shop.id != shop_id or payload.shop_id != shop_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non autorizzato ad aggiungere prodotti per questo negozio")
+
+    # Categoria, descrizione e immagine "vuote" diventano None: nel database non finiscono stringhe vuote
+    product_data = payload.model_dump()
+    product_data["category"] = _clean_category(product_data.get("category"))
+    product_data["description"] = _clean_category(product_data.get("description"))
+    product_data["image_url"] = _clean_image_url(product_data.get("image_url"))
+    new_product = Product(**product_data)
+    db.add(new_product)
+    db.commit()
+    db.refresh(new_product)
+    return new_product
+
+@router.put("/admin/products/{product_id}", response_model=ProductResponse)
+def update_product(
+    product_id: int,
+    name: str = Body(..., min_length=1, max_length=200),
+    description: str | None = Body(None, max_length=2000),
+    price: float = Body(..., ge=0),
+    category: str | None = Body(None, max_length=80),
+    image_url: str | None = Body(None, max_length=2000),
+    db: Session = Depends(get_db),
+    current_shop: Shop = Depends(get_current_shop)
+):
+    """
+    Modifica nome, descrizione, prezzo, categoria e immagine di un prodotto.
+    PROTETTA: Verifica che il prodotto appartenga al negozio loggato.
+    """
+    product = db.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prodotto non trovato")
+
+    # Controllo Tenant Isolation
+    if product.shop_id != current_shop.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi modificare un prodotto di un altro negozio")
+
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Il nome del prodotto non può essere vuoto")
+
+    product.name = clean_name
+    product.description = _clean_category(description)
+    product.price = price
+    product.category = _clean_category(category)
+    product.image_url = _clean_image_url(image_url)
+
+    db.commit()
+    db.refresh(product)
+    return product
+
+@router.delete("/admin/products/{product_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_product(product_id: int, db: Session = Depends(get_db), current_shop: Shop = Depends(get_current_shop)):
+    """
+    Elimina un prodotto dal catalogo.
+    PROTETTA: Verifica che il prodotto appartenga al negozio loggato.
+    (Nessun vincolo con altre tabelle: i prodotti non sono collegati alle prenotazioni.)
+    """
+    product = db.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prodotto non trovato")
+
+    # Controllo Tenant Isolation
+    if product.shop_id != current_shop.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Non puoi eliminare un prodotto di un altro negozio")
+
+    db.delete(product)
+    db.commit()
+    return

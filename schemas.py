@@ -61,6 +61,38 @@ class ServiceResponse(ServiceBase):
     shop_id: int
 
 
+# --- Product (NUOVO: Boutique) ---
+
+class ProductBase(BaseModel):
+    # Volutamente SENZA limiti: ProductResponse eredita da qui, e un limite in uscita farebbe
+    # fallire (500) l'intera pagina del negozio se nel database c'è un valore fuori misura.
+    # I limiti si applicano solo in ingresso, in ProductCreate.
+    name: str
+    description: Optional[str] = None
+    price: float
+    category: Optional[str] = None
+    image_url: Optional[str] = None
+
+
+class ProductCreate(ProductBase):
+    # Toglie gli spazi ai bordi di tutte le stringhe prima di controllare le lunghezze
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    shop_id: int
+    name: str = Field(..., min_length=1, max_length=200)
+    description: Optional[str] = Field(None, max_length=2000)
+    price: float = Field(..., ge=0)
+    category: Optional[str] = Field(None, max_length=80)
+    image_url: Optional[str] = Field(None, max_length=2000)
+
+
+class ProductResponse(ProductBase):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    shop_id: int
+
+
 # --- Shop ---
 
 class ShopBase(BaseModel):
@@ -88,6 +120,8 @@ class ShopResponse(ShopBase):
     id: int
     services: list[ServiceResponse] = Field(default_factory=list)
     barbers: list[BarberResponse] = Field(default_factory=list)
+    # NUOVO: prodotti della Boutique (lista vuota = il negozio non ha catalogo e il frontend non mostra la sezione)
+    products: list[ProductResponse] = Field(default_factory=list)
 
 
 # --- Appointment ---
