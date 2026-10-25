@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from database import engine
 from models import Base
-from routers import public, admin
+from routers import public, admin, master  # NUOVO: master
 
 # Genera le tabelle nel database Supabase all'avvio, se non esistono già
 # (crea le tabelle NUOVE; le colonne nuove di tabelle esistenti vanno aggiunte con migrazione_sicurezza.sql)
@@ -53,6 +53,13 @@ app.include_router(
     admin.router,
     prefix="/api/v1",
     tags=["Admin"]
+)
+
+# NUOVO: dashboard Master (tutte le rotte sono protette dalla chiave master: vedi routers/master.py)
+app.include_router(
+    master.router,
+    prefix="/api/v1",
+    tags=["Master"]
 )
 
 # Endpoint di Health Check formattato per i sistemi di monitoraggio Cloud
