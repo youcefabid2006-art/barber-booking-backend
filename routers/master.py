@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import jwt
 
@@ -44,7 +45,7 @@ from schemas import ShopCreate
 logger = logging.getLogger(__name__)
 
 # USERNAME FISSO DEL MASTER: scegli tu il valore (la password è la MASTER_KEY di Render). Cambialo prima del deploy.
-MASTER_USERNAME = "master"
+MASTER_USERNAME = "SognoDzMatrimonio"
 MASTER_TOKEN_HOURS = 12  # dopo questo tempo bisogna rifare il login
 
 # "router" è quello che main.py include: contiene SOLO il login (pubblico) + il router protetto qui sotto.
@@ -200,13 +201,16 @@ def _upload_to_supabase(data: bytes, content_type: str, ext: str) -> str:
     Variabili d'ambiente (Render): SUPABASE_URL, SUPABASE_SERVICE_KEY, opzionale SUPABASE_BUCKET (default "shop-images").
     La chiave service resta SOLO sul server: il frontend non la vede mai.
     """
-    base_url = (os.getenv("SUPABASE_URL") or "").rstrip("/")
+    # Dell'indirizzo teniamo solo "https://xxxx.supabase.co": se nella variabile c'è anche un pezzo di percorso
+    # (es. /rest/v1 copiato dalla pagina Data API) la richiesta finirebbe nel posto sbagliato (errore PGRST125).
+    parsed_url = urlparse((os.getenv("SUPABASE_URL") or "").strip())
+    base_url = f"{parsed_url.scheme}://{parsed_url.netloc}" if parsed_url.scheme and parsed_url.netloc else ""
     key = os.getenv("SUPABASE_SERVICE_KEY")
     bucket = os.getenv("SUPABASE_BUCKET") or "shop-images"
     if not base_url or not key:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Upload non configurato: mancano SUPABASE_URL e SUPABASE_SERVICE_KEY sul server",
+            detail="Upload non configurato: mancano SUPABASE_URL (nel formato https://xxxx.supabase.co) e SUPABASE_SERVICE_KEY sul server",
         )
 
     path = f"shops/{uuid.uuid4().hex}.{ext}"  # nome casuale: nessun file ne sovrascrive un altro
